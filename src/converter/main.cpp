@@ -46,6 +46,7 @@ struct ShowRequest {
 
 std::atomic<ULONGLONG> g_lastActivityTick{0};
 std::atomic<int> g_activeConversions{0};
+std::atomic<bool> g_closeRequested{false};
 std::mutex g_reqMutex;
 ShowRequest g_pendingReq;
 
@@ -69,15 +70,16 @@ int g_activeCategoryIdx = -1;
 // --- Pemantau Idle ---
 void IdleMonitorThread() {
     while (true) {
-        Sleep(1000);
+        Sleep(250);
         ULONGLONG elapsed = GetTickCount64() - g_lastActivityTick.load();
-        // Jangan matikan proses jika menu sedang tampil ATAU konversi/pop-up error sedang aktif
-        if (elapsed >= IDLE_TIMEOUT_MS && !g_isMenuVisible && g_activeConversions.load() == 0) {
-            std::wcout << L"[CONVERTER] Idle 2 menit tercapai. Menutup proses.\n";
+        bool shouldCloseNow = g_closeRequested.load() || (elapsed >= IDLE_TIMEOUT_MS);
+
+        if (shouldCloseNow && !g_isMenuVisible && g_activeConversions.load() == 0) {
             ExitProcess(0);
         }
     }
 }
+
 
 // --- Utilitas File & Engine ---
 std::wstring GetExeDirectory() {
@@ -733,9 +735,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 // --- Background Thread Named Pipe ---
+// --- Background Thread Named Pipe ---
 void PipeServerThread() {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    std::wcout << L"[CONVERTER] Siap.\n";
+    std::wcout << L"[CONVERTER] Siap menerima perintah di Named Pipe.\n";
 
     while (true) {
         HANDLE hPipe = CreateNamedPipeW(
@@ -758,8 +761,20 @@ void PipeServerThread() {
                 std::string command(buffer, bytesRead);
 
                 if (command == "FOCUS") {
-                    std::wcout << L"[CONVERTER] Timer idle reset.\n";
+                    g_closeRequested.store(false); // [BARU]
+                    g_lastActivityTick.store(GetTickCount64());
+                    std::wcout << L"[CONVERTER] Timer idle di-reset (Explorer fokus).\n";
+                } else if (command == "CLOSE") { // [BARU]
+                    g_closeRequested.store(true);
+                    if (!g_isMenuVisible && g_activeConversions.load() == 0) {
+                        DisconnectNamedPipe(hPipe);
+                        CloseHandle(hPipe);
+                        ExitProcess(0);
+                    }
                 } else if (command.rfind("SHOW ", 0) == 0) {
+                    g_closeRequested.store(false); // [BARU]
+                    g_lastActivityTick.store(GetTickCount64());
+
                     std::istringstream iss(command);
                     std::string tag;
                     int x = 0, y = 0;
@@ -791,6 +806,7 @@ void PipeServerThread() {
 
     CoUninitialize();
 }
+
 
 int main() {
     HANDLE hMutex = CreateMutexW(NULL, TRUE, CONVERTER_MUTEX);

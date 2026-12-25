@@ -1,0 +1,20 @@
+Cara Pakai!!
+
+Extract file > buka Orbis > Build > jalankan OrbisWatcher.exe
+
+Program akan otomatis mendaftarkan diri di startup. Program ini merupakan satu kesatuan
+shortcut key: Shift + middle click mouse (pencet tombol scroll pada mouse)
+
+Cara Kerja
+OrbisWatcher akan berjalan hanya sebagai pengamat, jika user membuka file explorer maka watcher akan membangunkan OrbisConverter (program inti/converternya). Jika user meminimize explorer dalam hitung mundur 2 menit OrbisConverter akan mati, jika user membuka Kembali explorer OrbisConverter akan dihidupkan Kembali. Jika user tetap membuka file explorer dan afk maka OrbisConverter akan mati.
+
+Cara Uninstall
+
+1. End task OrbisWatcher.exe dan OrbisConverter.exe
+	kalo mager pake command ini di cmd
+	taskkill /F /IM OrbisWatcher.exe /IM OrbisConverter.exe 2>$null
+
+2. delete folder
+
+3. Mau bersih 100%, buka registry
+win + R > regedit > cari folder HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run > cari OrbisWatcher.exe > delete

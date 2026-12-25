@@ -1,27 +1,68 @@
 #include <windows.h>
 #include <psapi.h>
-#include <iostream>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <sstream>
 
-const std::vector<std::wstring> TARGET_PROCESSES = {
-    L"explorer.exe",
- 
-};
-
 const wchar_t* PIPE_NAME = L"\\\\.\\pipe\\OrbisPipe";
+const wchar_t* WATCHER_MUTEX = L"Orbis_Watcher_Mutex";
 const wchar_t* CONVERTER_MUTEX = L"Orbis_Converter_Mutex";
 constexpr UINT WM_APP_TRIGGER = WM_APP + 1;
 constexpr UINT WM_APP_FOCUS   = WM_APP + 2;
+constexpr UINT WM_APP_UNFOCUS = WM_APP + 3;
 
 bool g_isTargetAppFocused = false;
 HHOOK g_mouseHook = NULL;
 HWINEVENTHOOK g_winEventHook = NULL;
+HWINEVENTHOOK g_minEventHook = NULL;
 DWORD g_mainThreadId = 0;
 
-// Mengecek apakah OrbisConverter.exe sudah berjalan
+std::wstring GetProcessExeName(HWND hwnd) {
+    if (!hwnd) return L"";
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == 0) return L"";
+
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!hProcess) return L"";
+
+    wchar_t processPath[MAX_PATH];
+    DWORD size = MAX_PATH;
+    std::wstring exeName;
+
+    if (QueryFullProcessImageNameW(hProcess, 0, processPath, &size)) {
+        std::wstring fullPath(processPath);
+        size_t lastSlash = fullPath.find_last_of(L"\\/");
+        exeName = (lastSlash != std::wstring::npos) ? fullPath.substr(lastSlash + 1) : fullPath;
+        std::transform(exeName.begin(), exeName.end(), exeName.begin(), ::towlower);
+    }
+
+    CloseHandle(hProcess);
+    return exeName;
+}
+
+bool IsExplorerClass(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t className[256] = {0};
+    if (GetClassNameW(hwnd, className, 256) == 0) return false;
+    std::wstring cls(className);
+    return (cls == L"CabinetWClass" || cls == L"ExploreWClass");
+}
+
+// True hanya jika jendela adalah File Explorer asli dan tidak sedang di-minimize
+bool IsActiveExplorerWindow(HWND hwnd) {
+    if (!hwnd || IsIconic(hwnd)) return false;
+    if (!IsExplorerClass(hwnd)) return false;
+    return GetProcessExeName(hwnd) == L"explorer.exe";
+}
+
+// True jika fokus sedang berada di radial menu atau pop-up error OrbisConverter
+bool IsOrbisConverterWindow(HWND hwnd) {
+    if (!hwnd) return false;
+    return GetProcessExeName(hwnd) == L"orbisconverter.exe";
+}
+
 bool IsConverterRunning() {
     HANDLE hMutex = OpenMutexW(SYNCHRONIZE, FALSE, CONVERTER_MUTEX);
     if (hMutex) {
@@ -31,10 +72,7 @@ bool IsConverterRunning() {
     return false;
 }
 
-// jalan OrbisConverter.exe dari folder yang sama dengan OrbisWatcher.exe
-bool EnsureConverterRunning() {
-    if (IsConverterRunning()) return true;
-
+bool LaunchConverterProcess() {
     wchar_t watcherPath[MAX_PATH];
     GetModuleFileNameW(NULL, watcherPath, MAX_PATH);
     std::wstring dir(watcherPath);
@@ -48,74 +86,68 @@ bool EnsureConverterRunning() {
     if (CreateProcessW(converterPath.c_str(), NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
-        std::wcout << L"[WATCHER] Meluncurkan OrbisConverter.exe...\n";
-        WaitNamedPipeW(PIPE_NAME, 1500); // Tunggu maksimal 1.5 detik sampai pipe siap
+        WaitNamedPipeW(PIPE_NAME, 1500);
         return true;
     }
-
-    std::wcerr << L"[WATCHER] Gagal meluncurkan OrbisConverter.exe!\n";
     return false;
 }
 
-// Mengirim pesan teks singkat ke OrbisConverter.exe via Named Pipe
-void SendPipeMessage(const std::string& message) {
-    if (!EnsureConverterRunning()) return;
-
+bool WriteRawPipe(const std::string& message) {
     HANDLE hPipe = CreateFileW(
         PIPE_NAME, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL
     );
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
 
-    if (hPipe != INVALID_HANDLE_VALUE) {
-        DWORD bytesWritten = 0;
-        WriteFile(hPipe, message.c_str(), static_cast<DWORD>(message.size()), &bytesWritten, NULL);
-        CloseHandle(hPipe);
+    DWORD bytesWritten = 0;
+    BOOL ok = WriteFile(hPipe, message.c_str(), static_cast<DWORD>(message.size()), &bytesWritten, NULL);
+    CloseHandle(hPipe);
+    return ok != FALSE;
+}
+
+// Menyalakan OrbisConverter jika mati, lalu mengirim pesan
+void SendWakeAndMessage(const std::string& message) {
+    if (IsConverterRunning()) {
+        if (WriteRawPipe(message)) return;
+        // Jika pipe gagal karena proses lama baru saja keluar, tunggu sebentar lalu jalankan ulang
+        Sleep(60);
+    }
+    if (LaunchConverterProcess()) {
+        WriteRawPipe(message);
     }
 }
 
-bool CheckForegroundProcess(HWND hwnd) {
-    if (!hwnd) return false;
+// Mengirim perintah tutup ke OrbisConverter hanya jika prosesnya sedang hidup
+void SendCloseIfRunning() {
+    if (!IsConverterRunning()) return;
+    WriteRawPipe("CLOSE");
+}
 
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-    if (processId == 0) return false;
-
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (!hProcess) return false;
-
-    wchar_t processPath[MAX_PATH];
-    DWORD size = MAX_PATH;
-    bool isMatch = false;
-
-    if (QueryFullProcessImageNameW(hProcess, 0, processPath, &size)) {
-        std::wstring fullPath(processPath);
-        size_t lastSlash = fullPath.find_last_of(L"\\/");
-        std::wstring exeName = (lastSlash != std::wstring::npos) ? fullPath.substr(lastSlash + 1) : fullPath;
-        std::transform(exeName.begin(), exeName.end(), exeName.begin(), ::towlower);
-
-        for (const auto& target : TARGET_PROCESSES) {
-            if (exeName == target) {
-                isMatch = true;
-                break;
-            }
-        }
+void UpdateExplorerFocusState(bool forceUnfocus = false) {
+    HWND fg = GetForegroundWindow();
+    if (!forceUnfocus && IsOrbisConverterWindow(fg)) {
+        return; // Abaikan perpindahan fokus ke radial menu / dialog milik OrbisConverter
     }
 
-    CloseHandle(hProcess);
-    return isMatch;
+    bool nowFocused = forceUnfocus ? false : IsActiveExplorerWindow(fg);
+
+    if (nowFocused && !g_isTargetAppFocused) {
+        g_isTargetAppFocused = true;
+        PostThreadMessageW(g_mainThreadId, WM_APP_FOCUS, 0, 0);
+    } else if (!nowFocused && g_isTargetAppFocused) {
+        g_isTargetAppFocused = false;
+        PostThreadMessageW(g_mainThreadId, WM_APP_UNFOCUS, 0, 0);
+    }
 }
 
 void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd,
                            LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
-    if (event == EVENT_SYSTEM_FOREGROUND) {
-        bool wasFocused = g_isTargetAppFocused;
-        g_isTargetAppFocused = CheckForegroundProcess(hwnd);
-
-        if (g_isTargetAppFocused && !wasFocused) {
-            std::wcout << L"[WATCHER] Masuk mode fokus -> Membangunkan OrbisConverter.\n";
-            PostThreadMessageW(g_mainThreadId, WM_APP_FOCUS, 0, 0);
-        } else if (!g_isTargetAppFocused && wasFocused) {
-            std::wcout << L"[WATCHER] Keluar mode fokus.\n";
+    if (event == EVENT_SYSTEM_MINIMIZESTART) {
+        // Jika jendela Explorer yang sedang aktif baru saja di-minimize, langsung matikan state fokus
+        if (IsExplorerClass(hwnd) && GetForegroundWindow() == hwnd) {
+            UpdateExplorerFocusState(true);
         }
+    } else if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZEEND) {
+        UpdateExplorerFocusState(false);
     }
 }
 
@@ -127,7 +159,6 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 MSLLHOOKSTRUCT* pMouse = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
                 HWND fgHwnd = GetForegroundWindow();
 
-                // Kirim ke message loop utama agar hook mouse tidak pernah lag
                 PostThreadMessageW(
                     g_mainThreadId, WM_APP_TRIGGER,
                     reinterpret_cast<WPARAM>(fgHwnd),
@@ -141,12 +172,16 @@ LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
 }
 
 int main() {
-    g_mainThreadId = GetCurrentThreadId();
-    std::wcout << L"=== ORBIS WATCHER ===\n";
+    HANDLE hMutex = CreateMutexW(NULL, TRUE, WATCHER_MUTEX);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (hMutex) CloseHandle(hMutex);
+        return 0;
+    }
 
-    g_isTargetAppFocused = CheckForegroundProcess(GetForegroundWindow());
+    g_mainThreadId = GetCurrentThreadId();
+    g_isTargetAppFocused = IsActiveExplorerWindow(GetForegroundWindow());
     if (g_isTargetAppFocused) {
-        SendPipeMessage("FOCUS");
+        SendWakeAndMessage("FOCUS");
     }
 
     g_winEventHook = SetWinEventHook(
@@ -154,10 +189,15 @@ int main() {
         NULL, WinEventProc, 0, 0,
         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
     );
+    g_minEventHook = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+        NULL, WinEventProc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandle(NULL), 0);
 
-    if (!g_winEventHook || !g_mouseHook) {
-        std::wcerr << L"[WATCHER] Gagal memasang Windows Hook!\n";
+    if (!g_winEventHook || !g_minEventHook || !g_mouseHook) {
+        if (hMutex) CloseHandle(hMutex);
         return 1;
     }
 
@@ -165,7 +205,10 @@ int main() {
     while (GetMessage(&msg, NULL, 0, 0)) {
         if (msg.hwnd == NULL) {
             if (msg.message == WM_APP_FOCUS) {
-                SendPipeMessage("FOCUS");
+                SendWakeAndMessage("FOCUS");
+                continue;
+            } else if (msg.message == WM_APP_UNFOCUS) {
+                SendCloseIfRunning();
                 continue;
             } else if (msg.message == WM_APP_TRIGGER) {
                 int x = static_cast<short>(LOWORD(msg.lParam));
@@ -174,7 +217,7 @@ int main() {
 
                 std::ostringstream oss;
                 oss << "SHOW " << x << " " << y << " " << hwndVal;
-                SendPipeMessage(oss.str());
+                SendWakeAndMessage(oss.str());
                 continue;
             }
         }
@@ -184,5 +227,7 @@ int main() {
 
     UnhookWindowsHookEx(g_mouseHook);
     UnhookWinEvent(g_winEventHook);
+    UnhookWinEvent(g_minEventHook);
+    if (hMutex) CloseHandle(hMutex);
     return 0;
 }
